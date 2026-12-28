@@ -114,14 +114,64 @@ static const char* usbFsTypeName(u8 fsType) {
     }
 }
 
+static std::atomic<bool> g_usbPopulateDirty{false};
+static std::atomic<u32> g_usbCbCount{0};
+static bool g_usbUseSafeFlags = false;
+
+static void usbPopulateCallback(const UsbHsFsDevice* /*devices*/, u32 device_count, void* /*user_data*/) {
+    g_usbCbCount.store(device_count);
+    g_usbPopulateDirty.store(true);
+}
+
+static std::string queryRawUsbDiag() {
+    Result rc = usbHsInitialize();
+    if (R_FAILED(rc)) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "usbHsInitErr 0x%X", static_cast<unsigned>(rc));
+        return buf;
+    }
+    UsbHsInterfaceFilter filter{};
+    UsbHsInterface infs[8]{};
+    s32 totalAll = 0, totalAvail = 0;
+    Result rAll = usbHsQueryAllInterfaces(&filter, infs, sizeof(infs), &totalAll);
+    UsbHsInterface availInfs[8]{};
+    Result rAvail = usbHsQueryAvailableInterfaces(&filter, availInfs, sizeof(availInfs), &totalAvail);
+    usbHsExit();
+
+    if (R_FAILED(rAll) && R_FAILED(rAvail)) {
+        char buf[80];
+        std::snprintf(buf, sizeof(buf), "RawQueryErr 0x%X", static_cast<unsigned>(rAll));
+        return buf;
+    }
+    char buf[160];
+    if (totalAll > 0) {
+        const auto& d = infs[0].device_desc;
+        const auto& i = infs[0].inf.interface_desc;
+        std::snprintf(buf, sizeof(buf),
+                      "RawUSB:%d Avail:%d | VID:%04X PID:%04X C:%02X/%02X/%02X",
+                      static_cast<int>(totalAll), static_cast<int>(totalAvail),
+                      d.idVendor, d.idProduct,
+                      i.bInterfaceClass, i.bInterfaceSubClass, i.bInterfaceProtocol);
+    } else {
+        std::snprintf(buf, sizeof(buf), "RawUSB:0 Avail:%d (Switch OS sees no USB device)", static_cast<int>(totalAvail));
+    }
+    return buf;
+}
+
 static bool initUsbOtgRobust() {
-    // Must set mount flags BEFORE usbHsFsInitialize so initial auto-mount uses them!
-    usbHsFsSetFileSystemMountFlags(UsbHsFsMountFlags_ReplayJournal | UsbHsFsMountFlags_IgnoreCaseSensitivity);
+    g_usbPopulateDirty.store(false);
+    g_usbCbCount.store(0);
+    if (g_usbUseSafeFlags) {
+        usbHsFsSetFileSystemMountFlags(UsbHsFsMountFlags_None);
+    } else {
+        usbHsFsSetFileSystemMountFlags(UsbHsFsMountFlags_ReplayJournal | UsbHsFsMountFlags_IgnoreCaseSensitivity);
+    }
+    usbHsFsSetPopulateCallback(usbPopulateCallback, nullptr);
     for (u8 idx = 0; idx < 3; ++idx) {
         Result rc = usbHsFsInitialize(idx);
         g_usbInitRc = rc;
         if (R_SUCCEEDED(rc)) {
-            usbHsFsSetFileSystemMountFlags(UsbHsFsMountFlags_ReplayJournal | UsbHsFsMountFlags_IgnoreCaseSensitivity);
+            usbHsFsSetPopulateCallback(usbPopulateCallback, nullptr);
             return true;
         }
     }
@@ -298,7 +348,7 @@ static bool uploadSingleFileToDrive(const std::string& baseUrl, const std::strin
     struct curl_slist* hdrs = nullptr;
     hdrs = curl_slist_append(hdrs, "Content-Type: text/plain");
     hdrs = curl_slist_append(hdrs, "Expect:");
-    hdrs = curl_slist_append(hdrs, "User-Agent: PhotoUp/2.2");
+    hdrs = curl_slist_append(hdrs, "User-Agent: PhotoUp/2.3");
 
     std::string respBody;
     curl_easy_setopt(curl, CURLOPT_URL, fullUrl.c_str());
@@ -2472,8 +2522,8 @@ int main(int, char**) {
         Uint32 now = SDL_GetTicks();
 
         // Poll completed background saves
-        // Hot-plug monitor for USB OTG drives (checks every 500ms)
-        if (g_usbReady && now - lastUsbCheckTick > 350) {
+        // Hot-plug monitor for USB OTG drives (instant via populateCallback + 400ms fallback)
+        if (g_usbReady && (g_usbPopulateDirty.exchange(false) || (now - lastUsbCheckTick > 400))) {
             lastUsbCheckTick = now;
             auto usbs = listMountedUsbDrives(g_usbReady);
             if (usbs.size() > lastUsbCount) {
@@ -2728,6 +2778,7 @@ int main(int, char**) {
                     scheduleAllThumbnailsBackground();
                 }
             } else if (kDown & HidNpadButton_Minus) {
+                g_usbUseSafeFlags = !g_usbUseSafeFlags;
                 if (g_usbReady) usbHsFsExit();
                 g_usbReady = initUsbOtgRobust();
                 lastUsbCount = listMountedUsbDrives(g_usbReady).size();
@@ -2735,13 +2786,12 @@ int main(int, char**) {
                 scanDirectory(currentDir, allEntries, imageEntries);
                 pickerIdx = 0;
                 pickerScroll = 0;
-                char umsg[128];
                 if (g_usbReady) {
-                    std::snprintf(umsg, sizeof(umsg), "USB Rescan: %zu drive(s) mounted", lastUsbCount);
-                    showToast(umsg, false, 2000);
+                    showToast(g_usbUseSafeFlags ? "Rescanning USB (Safe Flags) - wait 2s..." : "Rescanning USB (Journal Flags) - wait 2s...", false, 2200);
                 } else {
-                    std::snprintf(umsg, sizeof(umsg), "USB Init failed (0x%X) - try Hold R (Full RAM)", static_cast<unsigned>(g_usbInitRc));
-                    showToast(umsg, true, 3000);
+                    char umsg[128];
+                    std::snprintf(umsg, sizeof(umsg), "USB Init failed (0x%X) - Hold R Full RAM", static_cast<unsigned>(g_usbInitRc));
+                    showToast(umsg, true, 3200);
                 }
             } else if ((kDown & HidNpadButton_Y) && !imageEntries.empty()) {
                 mode = AppMode::GALLERY;
@@ -3364,7 +3414,7 @@ int main(int, char**) {
         SDL_RenderFillRect(renderer, &header);
 
         if (mode == AppMode::FOLDER_PICKER) {
-            std::string hdrTitle = (currentDir == "STORAGE://") ? "Photo Up v2.2  |  Select Storage (SD / USB OTG)" : ("Photo Up v2.2  |  " + currentDir);
+            std::string hdrTitle = (currentDir == "STORAGE://") ? "Photo Up v2.3  |  Select Storage (SD / USB OTG)" : ("Photo Up v2.3  |  " + currentDir);
             drawText(renderer, hdrTitle, 24, 16, 2, white, SCREEN_W - 256);
 
             SDL_Rect btnStorageHdr = {SCREEN_W - 220, 8, 200, 32};
@@ -3402,12 +3452,26 @@ int main(int, char**) {
             SDL_RenderFillRect(renderer, &footer);
             std::string fpFoot;
             if (currentDir == "STORAGE://") {
-                char fb[128];
+                static Uint32 lastDiagTick = 0;
+                static std::string cachedRawDiag = "RawUSB: ...";
+                if (now - lastDiagTick > 1000) {
+                    lastDiagTick = now;
+                    cachedRawDiag = queryRawUsbDiag();
+                }
+                SDL_Rect diagBar = {18, SCREEN_H - FOOTER_H - 36, SCREEN_W - 36, 30};
+                SDL_SetRenderDrawColor(renderer, 14, 22, 38, 235);
+                SDL_RenderFillRect(renderer, &diagBar);
+                drawThickRect(renderer, diagBar, 1, {51, 65, 85, 255});
+                drawText(renderer, cachedRawDiag, diagBar.x + 12, diagBar.y + 7, 2, amber, diagBar.w - 24);
+
+                char fb[160];
                 if (g_usbReady) {
                     u32 physCnt = usbHsFsGetPhysicalDeviceCount();
-                    std::snprintf(fb, sizeof(fb), "USB Phys:%u Mount:%zu (FAT/exFAT/NTFS/EXT) | [A]Open [-]Rescan [+]Exit", physCnt, lastUsbCount);
+                    std::snprintf(fb, sizeof(fb), "Phys:%u Mount:%zu Cb:%u Flags:%s | [A]Open [-]Rescan [+]Exit",
+                                  physCnt, lastUsbCount, static_cast<unsigned>(g_usbCbCount.load()),
+                                  g_usbUseSafeFlags ? "SAFE" : "JRNL");
                 } else {
-                    std::snprintf(fb, sizeof(fb), "USB Init Err 0x%X (Launch Hold-R Full RAM)  |  [-]Retry  [+]Exit", static_cast<unsigned>(g_usbInitRc));
+                    std::snprintf(fb, sizeof(fb), "USB Init Err 0x%X (Hold-R Full RAM)  |  [-]Retry  [+]Exit", static_cast<unsigned>(g_usbInitRc));
                 }
                 fpFoot = fb;
             } else {
@@ -3758,7 +3822,7 @@ int main(int, char**) {
             SDL_RenderFillRect(renderer, &box);
             drawThickRect(renderer, box, 2, accent);
 
-            drawText(renderer, "Settings - Photo Up v2.2", 190, 190, 3, white);
+            drawText(renderer, "Settings - Photo Up v2.3", 190, 190, 3, white);
 
             drawText(renderer, "Google Drive Upload URL (Apps Script Web App .../exec):", 190, 260, 2, muted);
             SDL_Rect urlBox = {190, 292, 900, 52};
