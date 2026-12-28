@@ -102,7 +102,10 @@ static bool initUsbOtgRobust() {
     for (u8 idx = 0; idx < 3; ++idx) {
         Result rc = usbHsFsInitialize(idx);
         g_usbInitRc = rc;
-        if (R_SUCCEEDED(rc)) return true;
+        if (R_SUCCEEDED(rc)) {
+            usbHsFsSetFileSystemMountFlags(UsbHsFsMountFlags_ReplayJournal | UsbHsFsMountFlags_IgnoreCaseSensitivity);
+            return true;
+        }
     }
     return false;
 }
@@ -238,24 +241,36 @@ static std::string base64Encode(const uint8_t* data, size_t len) {
     return out;
 }
 
-static size_t curlDiscardWrite(void*, size_t size, size_t nmemb, void*) {
+static size_t curlCaptureWrite(void* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* out = static_cast<std::string*>(userdata);
+    if (out->size() < 4096) {
+        out->append(static_cast<const char*>(ptr), std::min(size * nmemb, static_cast<size_t>(4096) - out->size()));
+    }
     return size * nmemb;
 }
 
-static bool uploadSingleFileToDrive(const std::string& baseUrl, const std::string& filePath, const std::string& fileName) {
+static bool uploadSingleFileToDrive(const std::string& baseUrl, const std::string& filePath,
+                                    const std::string& fileName, std::string& errOut) {
+    errOut.clear();
+    if (baseUrl.find("drive.google.com") != std::string::npos) {
+        errOut = "Use Apps Script URL (script.google.com/.../exec), not Drive folder URL";
+        return false;
+    }
+
     FILE* fp = std::fopen(filePath.c_str(), "rb");
-    if (!fp) return false;
+    if (!fp) { errOut = "Cannot open file"; return false; }
     std::fseek(fp, 0, SEEK_END);
     long fsize = std::ftell(fp);
     std::fseek(fp, 0, SEEK_SET);
     if (fsize <= 0 || fsize > 40 * 1024 * 1024) {
         std::fclose(fp);
+        errOut = "File empty or >40MB";
         return false;
     }
     std::vector<uint8_t> raw(static_cast<size_t>(fsize));
     size_t nread = std::fread(raw.data(), 1, raw.size(), fp);
     std::fclose(fp);
-    if (nread != raw.size()) return false;
+    if (nread != raw.size()) { errOut = "File read error"; return false; }
 
     std::string b64 = base64Encode(raw.data(), raw.size());
     raw.clear();
@@ -266,11 +281,14 @@ static bool uploadSingleFileToDrive(const std::string& baseUrl, const std::strin
     fullUrl += urlEncode(fileName);
 
     CURL* curl = curl_easy_init();
-    if (!curl) return false;
+    if (!curl) { errOut = "CURL init failed"; return false; }
 
     struct curl_slist* hdrs = nullptr;
     hdrs = curl_slist_append(hdrs, "Content-Type: text/plain");
+    hdrs = curl_slist_append(hdrs, "Expect:");
+    hdrs = curl_slist_append(hdrs, "User-Agent: PhotoUp/2.1");
 
+    std::string respBody;
     curl_easy_setopt(curl, CURLOPT_URL, fullUrl.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -279,8 +297,10 @@ static bool uploadSingleFileToDrive(const std::string& baseUrl, const std::strin
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlDiscardWrite);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlCaptureWrite);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &respBody);
 
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
@@ -289,7 +309,23 @@ static bool uploadSingleFileToDrive(const std::string& baseUrl, const std::strin
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(curl);
 
-    return (res == CURLE_OK && httpCode >= 200 && httpCode < 400);
+    if (res != CURLE_OK) {
+        char ebuf[96];
+        std::snprintf(ebuf, sizeof(ebuf), "Net err %d (check Wi-Fi/DNS)", static_cast<int>(res));
+        errOut = ebuf;
+        return false;
+    }
+    if (httpCode < 200 || httpCode >= 400) {
+        char ebuf[96];
+        std::snprintf(ebuf, sizeof(ebuf), "HTTP %ld (check Apps Script Deploy=Anyone)", httpCode);
+        errOut = ebuf;
+        return false;
+    }
+    if (respBody.find("\"ok\":false") != std::string::npos) {
+        errOut = "Apps Script error (check FOLDER_ID)";
+        return false;
+    }
+    return true;
 }
 
 struct UploadStatus {
@@ -300,6 +336,7 @@ struct UploadStatus {
     int failCount = 0;
     int totalCount = 0;
     std::string currentName;
+    std::string lastError;
 };
 
 class AsyncUploader {
@@ -325,13 +362,15 @@ public:
                     std::lock_guard<std::mutex> lk(mtx_);
                     status_.currentName = copy[i].name;
                 }
-                bool s = uploadSingleFileToDrive(url, copy[i].fullPath, copy[i].name);
+                std::string fileErr;
+                bool s = uploadSingleFileToDrive(url, copy[i].fullPath, copy[i].name, fileErr);
                 if (s) ++ok; else ++fail;
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
                     status_.doneCount = static_cast<int>(i + 1);
                     status_.okCount = ok;
                     status_.failCount = fail;
+                    if (!s && !fileErr.empty()) status_.lastError = fileErr;
                 }
             }
             {
@@ -2131,6 +2170,8 @@ int main(int, char**) {
     std::vector<EraseDot> eraseStrokes;
     float eraseBrushR = 0.045f;
     bool paintingErase = false;
+    int toolbarIdx = 0;      // 0..10: AUTO, WB, SPOT, -, +, CROP, ERASE, RST, SAVE, UPLOAD, SET
+    bool toolbarFocus = false;
     float lastEraseX = -1.0f, lastEraseY = -1.0f;
     AsyncUploader uploader;
     AppSettings settings = loadSettings();
@@ -2518,8 +2559,12 @@ int main(int, char**) {
                 std::snprintf(umsg, sizeof(umsg), "Uploaded %d/%d photos to Google Drive!", upStat.okCount, upStat.totalCount);
                 showToast(umsg, false, 3500);
             } else {
-                std::snprintf(umsg, sizeof(umsg), "Upload done: %d OK, %d failed (check Wi-Fi/URL)", upStat.okCount, upStat.failCount);
-                showToast(umsg, true, 3500);
+                if (!upStat.lastError.empty()) {
+                    std::snprintf(umsg, sizeof(umsg), "Upload fail (%d/%d): %s", upStat.okCount, upStat.totalCount, upStat.lastError.c_str());
+                } else {
+                    std::snprintf(umsg, sizeof(umsg), "Upload done: %d OK, %d failed (check Wi-Fi/URL)", upStat.okCount, upStat.failCount);
+                }
+                showToast(umsg, true, 4500);
             }
         }
 
@@ -2812,6 +2857,94 @@ int main(int, char**) {
                 triggerAutoSaveIfDirty();
             };
 
+
+
+            auto activateToolbarIdx = [&](int idx) {
+                switch (idx) {
+                    case 0: toggleAutoLight(); break;
+                    case 1:
+                        if (activeTool == EditTool::WB) activeTool = EditTool::NONE;
+                        else {
+                            zoom1to1 = false;
+                            activeTool = EditTool::WB;
+                            if (edit.wbMode == 0 && std::abs(edit.wbTemp) < 0.5f) {
+                                edit.wbMode = 1;
+                                edit.dirty = true;
+                                editedPreviewDirty = true;
+                            }
+                            showToast("White Balance: Preset / Temp / Tint  ([A] Save)", false, 1600);
+                        }
+                        break;
+                    case 2: toggleSpotTool(); break;
+                    case 3:
+                        if (activeTool == EditTool::ERASE) {
+                            eraseBrushR = std::clamp(eraseBrushR - 0.01f, 0.015f, 0.12f);
+                            showToast("Brush size: smaller", false, 900);
+                        } else if (activeTool == EditTool::WB) {
+                            edit.wbTemp = std::clamp(edit.wbTemp - 5.0f, -50.0f, 50.0f);
+                            if (edit.wbMode == 0) edit.wbMode = 4;
+                            edit.dirty = edit.hasEdits();
+                            editedPreviewDirty = true;
+                        } else {
+                            zoom1to1 = false;
+                            activeTool = EditTool::SPOT;
+                            edit.spotEnabled = true;
+                            edit.spotEV = std::clamp(edit.spotEV - 0.20f, -1.5f, 1.5f);
+                            edit.dirty = true;
+                            editedPreviewDirty = true;
+                        }
+                        break;
+                    case 4:
+                        if (activeTool == EditTool::ERASE) {
+                            eraseBrushR = std::clamp(eraseBrushR + 0.01f, 0.015f, 0.12f);
+                            showToast("Brush size: larger", false, 900);
+                        } else if (activeTool == EditTool::WB) {
+                            edit.wbTemp = std::clamp(edit.wbTemp + 5.0f, -50.0f, 50.0f);
+                            if (edit.wbMode == 0) edit.wbMode = 4;
+                            edit.dirty = edit.hasEdits();
+                            editedPreviewDirty = true;
+                        } else {
+                            zoom1to1 = false;
+                            activeTool = EditTool::SPOT;
+                            edit.spotEnabled = true;
+                            edit.spotEV = std::clamp(edit.spotEV + 0.20f, -1.5f, 1.5f);
+                            edit.dirty = true;
+                            editedPreviewDirty = true;
+                        }
+                        break;
+                    case 5: toggleCropTool(); break;
+                    case 6:
+                        if (activeTool == EditTool::ERASE) activeTool = EditTool::NONE;
+                        else {
+                            zoom1to1 = false;
+                            activeTool = EditTool::ERASE;
+                            showToast("AI Erase: Highlight object on screen, then press [A]", false, 2200);
+                        }
+                        break;
+                    case 7: resetEdits(); break;
+                    case 8: manualSaveNow(); break;
+                    case 9:
+                        if (uploader.isActive()) {
+                            showToast("Upload already in progress...", false, 1500);
+                        } else if (settings.gdriveUrl.empty()) {
+                            showSettingsModal = true;
+                            showToast("Please set Google Drive URL in Settings first", true, 2500);
+                        } else if (settings.gdriveUrl.find("drive.google.com") != std::string::npos) {
+                            showSettingsModal = true;
+                            showToast("Use Apps Script URL (script.google.com/.../exec)!", true, 3000);
+                        } else if (!imageEntries.empty()) {
+                            triggerAutoSaveIfDirty();
+                            uploader.startBatch(settings.gdriveUrl, imageEntries);
+                            showToast("Uploading all photos to Google Drive...", false, 2200);
+                        }
+                        break;
+                    case 10:
+                        showSettingsModal = true;
+                        break;
+                    default: break;
+                }
+            };
+
             // Controller shortcuts for edit tools
             if (zrHeld && (kDown & HidNpadButton_L)) {
                 if (activeTool == EditTool::WB) {
@@ -2865,6 +2998,9 @@ int main(int, char**) {
                 } else if (activeTool != EditTool::NONE) {
                     activeTool = EditTool::NONE;
                     triggerAutoSaveIfDirty();
+                } else if (toolbarFocus) {
+                    activateToolbarIdx(toolbarIdx);
+                    if (toolbarIdx != 3 && toolbarIdx != 4) toolbarFocus = false;
                 } else {
                     toggleZoomAt(mainViewport.x + mainViewport.w / 2,
                                  mainViewport.y + mainViewport.h / 2);
@@ -2872,6 +3008,8 @@ int main(int, char**) {
             } else if ((kDown & HidNpadButton_B) && !zrHeld) {
                 if (activeTool != EditTool::NONE) {
                     activeTool = EditTool::NONE;
+                } else if (toolbarFocus) {
+                    toolbarFocus = false;
                 } else if (zoom1to1) {
                     zoom1to1 = false;
                 } else {
@@ -2930,11 +3068,18 @@ int main(int, char**) {
                 }
             }
 
-            // Photo navigation (L/R always flip photos & auto-save any pending edits!)
+            // L / R move selection Left / Right across Top Toolbar Menu (press A to activate!)
+            if (!zrHeld && (kDown & HidNpadButton_L)) {
+                if (!toolbarFocus) { toolbarFocus = true; toolbarIdx = 10; }
+                else toolbarIdx = (toolbarIdx + 10) % 11;
+            } else if (!zrHeld && (kDown & HidNpadButton_R)) {
+                if (!toolbarFocus) { toolbarFocus = true; toolbarIdx = 0; }
+                else toolbarIdx = (toolbarIdx + 1) % 11;
+            }
+
+            // Photo navigation via D-Pad / Left Stick (auto-saves pending edits)
             int delta = 0;
-            if (kDown & HidNpadButton_L) delta = -1;
-            else if (kDown & HidNpadButton_R) delta = 1;
-            else if (!zoom1to1 && activeTool == EditTool::NONE) {
+            if (!zoom1to1 && activeTool == EditTool::NONE) {
                 if (kDown & (HidNpadButton_Up | HidNpadButton_Left)) delta = -1;
                 else if (kDown & (HidNpadButton_Down | HidNpadButton_Right)) delta = 1;
                 else if ((kHeld & (HidNpadButton_Up | HidNpadButton_Left)) && now - lastNavTick > 95) delta = -1;
@@ -3277,7 +3422,7 @@ int main(int, char**) {
         SDL_RenderFillRect(renderer, &header);
 
         if (mode == AppMode::FOLDER_PICKER) {
-            std::string hdrTitle = (currentDir == "STORAGE://") ? "Photo Up v2.0  |  Select Storage (SD / USB OTG)" : ("Photo Up v2.0  |  " + currentDir);
+            std::string hdrTitle = (currentDir == "STORAGE://") ? "Photo Up v2.1  |  Select Storage (SD / USB OTG)" : ("Photo Up v2.1  |  " + currentDir);
             drawText(renderer, hdrTitle, 24, 16, 2, white, SCREEN_W - 256);
 
             SDL_Rect btnStorageHdr = {SCREEN_W - 220, 8, 200, 32};
@@ -3317,7 +3462,8 @@ int main(int, char**) {
             if (currentDir == "STORAGE://") {
                 char fb[128];
                 if (g_usbReady) {
-                    std::snprintf(fb, sizeof(fb), "USB(FAT/exFAT/NTFS/EXT): OK (%zu)  |  [A]Open  [-]Rescan USB  [+]Exit", lastUsbCount);
+                    u32 physCnt = usbHsFsGetPhysicalDeviceCount();
+                    std::snprintf(fb, sizeof(fb), "USB Phys:%u Mount:%zu (FAT/exFAT/NTFS/EXT) | [A]Open [-]Rescan [+]Exit", physCnt, lastUsbCount);
                 } else {
                     std::snprintf(fb, sizeof(fb), "USB Init Err 0x%X (Launch Hold-R Full RAM)  |  [-]Retry  [+]Exit", static_cast<unsigned>(g_usbInitRc));
                 }
@@ -3374,6 +3520,13 @@ int main(int, char**) {
             drawBtn(btnSave, saver.isSaving() ? "SAVING" : "SAVE", edit.dirty, emerald);
             drawBtn(btnUpload, upStat.active ? "UP..." : "UPLOAD", upStat.active, accent);
             drawBtn(btnSettings, "SET", showSettingsModal, amber);
+            if (toolbarFocus) {
+                const SDL_Rect tRects[11] = {
+                    btnAuto, btnWB, btnSpot, btnSpotSub, btnSpotAdd,
+                    btnCrop, btnErase, btnReset, btnSave, btnUpload, btnSettings
+                };
+                drawThickRect(renderer, tRects[toolbarIdx], 3, amber);
+            }
 
             // Show live Spot EV readout right next to RST when Spot is enabled
             if (edit.spotEnabled) {
@@ -3634,7 +3787,7 @@ int main(int, char**) {
                 drawText(renderer, "[Stick/Drag]Pan [A/2xTap]Fit [X]Del [ZL+X]Undo [B]Back [+]Exit",
                          18, SCREEN_H - 34, 2, white, SCREEN_W - 36);
             } else {
-                drawText(renderer, "[L/R]Img [2xTap]1:1 [Y]Auto [-]NR [X]Del [ZL+X]Undo [B]Dir [+]Exit",
+                drawText(renderer, "[D-Pad]Img [L/R]TopMenu [A]Use/1:1 [Y]Auto [-]NR [X]Del [ZL+X]Undo",
                          18, SCREEN_H - 34, 2, muted, SCREEN_W - 36);
             }
         }
