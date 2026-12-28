@@ -14,8 +14,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <cerrno>
 #include <deque>
 #include <dirent.h>
+#include <unistd.h>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -98,7 +100,23 @@ struct StorageDrive {
 static std::string trimStr(const std::string& s);
 static Result g_usbInitRc = 0;
 
+static const char* usbFsTypeName(u8 fsType) {
+    switch (fsType) {
+        case 1: return "FAT12";
+        case 2: return "FAT16";
+        case 3: return "FAT32";
+        case 4: return "exFAT";
+        case 5: return "NTFS";
+        case 6: return "EXT2";
+        case 7: return "EXT3";
+        case 8: return "EXT4";
+        default: return "USB";
+    }
+}
+
 static bool initUsbOtgRobust() {
+    // Must set mount flags BEFORE usbHsFsInitialize so initial auto-mount uses them!
+    usbHsFsSetFileSystemMountFlags(UsbHsFsMountFlags_ReplayJournal | UsbHsFsMountFlags_IgnoreCaseSensitivity);
     for (u8 idx = 0; idx < 3; ++idx) {
         Result rc = usbHsFsInitialize(idx);
         g_usbInitRc = rc;
@@ -119,14 +137,15 @@ static std::vector<StorageDrive> listMountedUsbDrives(bool usbReady) {
     std::vector<UsbHsFsDevice> devs(count);
     u32 listed = usbHsFsListMountedDevices(devs.data(), count);
     for (u32 i = 0; i < listed; ++i) {
-        std::string nm = devs[i].name;
+        std::string nm = trimStr(devs[i].name);
         if (nm.empty()) continue;
         if (nm.back() == ':') nm += '/';
         else if (nm.find(":/") == std::string::npos) nm += ":/";
         std::string prod = trimStr(devs[i].product_name);
+        std::string fsTag = usbFsTypeName(devs[i].fs_type);
         std::string lbl = prod.empty()
-            ? ("USB OTG " + std::to_string(i + 1) + " (" + nm + ")")
-            : ("USB: " + prod + " (" + nm + ")");
+            ? ("USB OTG " + std::to_string(i + 1) + " [" + fsTag + "] (" + nm + ")")
+            : ("USB: " + prod + " [" + fsTag + "] (" + nm + ")");
         out.push_back({nm, lbl});
     }
     return out;
@@ -136,7 +155,6 @@ static const char* SETTINGS_FILE = "sdmc:/switch/PhotoUp/settings.ini";
 
 struct AppSettings {
     std::string gdriveUrl;
-    std::string geminiApiKey;
 };
 
 static std::string trimStr(const std::string& s) {
@@ -156,8 +174,7 @@ static AppSettings loadSettings() {
         std::string s = trimStr(line);
         if (s.rfind("gdrive_url=", 0) == 0) {
             st.gdriveUrl = trimStr(s.substr(11));
-        } else if (s.rfind("gemini_api_key=", 0) == 0) {
-            st.geminiApiKey = trimStr(s.substr(15));
+
         }
     }
     std::fclose(fp);
@@ -169,7 +186,6 @@ static bool saveSettings(const AppSettings& st) {
     FILE* fp = std::fopen(SETTINGS_FILE, "wb");
     if (!fp) return false;
     std::fprintf(fp, "gdrive_url=%s\n", st.gdriveUrl.c_str());
-    std::fprintf(fp, "gemini_api_key=%s\n", st.geminiApiKey.c_str());
     std::fclose(fp);
     return true;
 }
@@ -193,11 +209,7 @@ static bool editTextWithKeyboard(std::string& val, const char* header, const cha
     return false;
 }
 
-static std::string maskApiKey(const std::string& key) {
-    if (key.empty()) return "(Not configured - press X to enter API Key)";
-    if (key.size() <= 10) return "**********";
-    return key.substr(0, 6) + "****************" + key.substr(key.size() - 4);
-}
+
 
 static std::string urlEncode(const std::string& s) {
     static const char* HEX = "0123456789ABCDEF";
@@ -286,7 +298,7 @@ static bool uploadSingleFileToDrive(const std::string& baseUrl, const std::strin
     struct curl_slist* hdrs = nullptr;
     hdrs = curl_slist_append(hdrs, "Content-Type: text/plain");
     hdrs = curl_slist_append(hdrs, "Expect:");
-    hdrs = curl_slist_append(hdrs, "User-Agent: PhotoUp/2.1");
+    hdrs = curl_slist_append(hdrs, "User-Agent: PhotoUp/2.2");
 
     std::string respBody;
     curl_easy_setopt(curl, CURLOPT_URL, fullUrl.c_str());
@@ -458,6 +470,9 @@ struct EditState {
     float wbGainG = 1.0f;
     float wbGainB = 1.0f;
 
+    // Offline object removal strokes applied to this photo
+    std::vector<EraseDot> appliedEraseStrokes;
+
     bool dirty = false;
 
     void reset() {
@@ -479,6 +494,7 @@ struct EditState {
         wbTemp = 0.0f;
         wbTint = 0.0f;
         wbGainR = wbGainG = wbGainB = 1.0f;
+        appliedEraseStrokes.clear();
         dirty = false;
     }
 
@@ -487,7 +503,8 @@ struct EditState {
                (spotEnabled && std::abs(spotEV) > 0.02f) ||
                (cropEnabled && cropScale < 0.995f) ||
                (noiseLevel > 0) ||
-               (wbMode != 0 || std::abs(wbTemp) > 0.5f || std::abs(wbTint) > 0.5f);
+               (wbMode != 0 || std::abs(wbTemp) > 0.5f || std::abs(wbTint) > 0.5f) ||
+               !appliedEraseStrokes.empty();
     }
 
     void clampCrop() {
@@ -633,8 +650,32 @@ static void scanDirectory(const std::string& dirPath,
         return;
     }
 
+    static std::string lastDirErr;
+    lastDirErr.clear();
     std::vector<FileEntry> dirs;
+
+    // libusbhsfs devoptab requires chdir() to switch default device before opendir() on umsX:/
+    bool chdirOk = (chdir(dirPath.c_str()) == 0);
     DIR* dir = opendir(dirPath.c_str());
+    if (!dir && chdirOk) {
+        dir = opendir(".");
+    }
+    if (!dir && dirPath.size() > 2 && dirPath.back() == '/') {
+        std::string noSlash = dirPath.substr(0, dirPath.size() - 1);
+        if (chdir(noSlash.c_str()) == 0) dir = opendir(".");
+        if (!dir) dir = opendir(noSlash.c_str());
+    }
+    if (!dir) {
+        int e = errno;
+        char ebuf[128];
+        std::snprintf(ebuf, sizeof(ebuf), "[Cannot open %s: err %d (%s)]",
+                      dirPath.c_str(), e, std::strerror(e));
+        FileEntry errItem;
+        errItem.name = ebuf;
+        errItem.fullPath = "STORAGE://";
+        errItem.isDir = true;
+        dirs.push_back(errItem);
+    }
     if (dir) {
         struct dirent* ent;
         while ((ent = readdir(dir)) != nullptr) {
@@ -1296,6 +1337,8 @@ static DecodedImage runDecodeJob(const LoadJob& job) {
     return out;
 }
 
+static void applyOfflineInpaint(uint8_t* img, int w, int h, int ch, const std::vector<EraseDot>& strokes);
+
 // Full-Resolution Auto-Save Worker (preserves exact original pixel resolution!)
 static SaveResult runFullResSave(const std::string& origPath, const EditState& ed) {
     SaveResult res;
@@ -1319,6 +1362,11 @@ static SaveResult runFullResSave(const std::string& origPath, const EditState& e
     }
     if (saveEd.autoLight || hasWB || (saveEd.spotEnabled && std::abs(saveEd.spotEV) > 0.02f)) {
         applyLightEdits(full.pixels.data(), full.pixels.data(), full.w, full.h, full.channels, saveEd);
+    }
+
+    // 1a. Apply Offline Object Removal at full original resolution
+    if (!ed.appliedEraseStrokes.empty()) {
+        applyOfflineInpaint(full.pixels.data(), full.w, full.h, full.channels, ed.appliedEraseStrokes);
     }
 
     // 1b. Apply Edge-Preserving Noise Reduction at full original resolution
@@ -1614,315 +1662,248 @@ static bool extractInlineImageBase64(const std::string& json, std::string& outB6
     return true;
 }
 
-struct GeminiEraseResult {
-    bool ok = false;
-    std::string outPath;
-    std::string shortName;
-    std::string errorMsg;
-    int outW = 0;
-    int outH = 0;
-};
+// Fast Offline Multi-Scale Harmonic + Ring-Texture Inpainting (Zero AI, 100% Local)
+static void applyOfflineInpaint(uint8_t* img, int w, int h, int ch,
+                                const std::vector<EraseDot>& strokes) {
+    if (!img || w < 4 || h < 4 || ch < 3 || strokes.empty()) return;
 
-static size_t curlWriteStr(void* ptr, size_t size, size_t nmemb, void* userdata) {
-    auto* out = static_cast<std::string*>(userdata);
-    out->append(static_cast<const char*>(ptr), size * nmemb);
-    return size * nmemb;
-}
-
-static GeminiEraseResult runGeminiEraseJob(const std::string& apiKey,
-                                           const std::string& origPath,
-                                           const std::vector<EraseDot>& strokes) {
-    GeminiEraseResult res;
-    if (apiKey.empty()) {
-        res.errorMsg = "Gemini API Key not set (open SET)";
-        return res;
-    }
-    if (strokes.empty()) {
-        res.errorMsg = "Highlight an area to remove first";
-        return res;
-    }
-
-    // 1. Decode full-res original photo
-    DecodedImage full;
-    bool ok = isJpegFile(origPath) ? decodeJpegFast(origPath, 0, 0, false, full) : false;
-    if (!ok) ok = decodeGenericImage(origPath, 0, 0, full);
-    if (!ok || full.pixels.empty() || full.w <= 0 || full.h <= 0) {
-        res.errorMsg = "Failed to read original photo";
-        return res;
-    }
-
-    // 2. Downscale a working copy (max 1536px long edge) for fast Gemini API transfer
-    int maxDim = std::max(full.w, full.h);
-    float scale = (maxDim > 1536) ? (1536.0f / static_cast<float>(maxDim)) : 1.0f;
-    int gw = std::max(64, static_cast<int>(std::round(full.w * scale)));
-    int gh = std::max(64, static_cast<int>(std::round(full.h * scale)));
-
-    std::vector<uint8_t> cleanSmall(static_cast<size_t>(gw) * gh * 3);
-    resizeRGB24Bilinear(full.pixels.data(), full.w, full.h, full.channels, cleanSmall.data(), gw, gh);
-
-    // 3. Paint bright red highlight guide onto a second copy
-    std::vector<uint8_t> guideSmall = cleanSmall;
-    int minSmall = std::min(gw, gh);
-    for (const auto& dot : strokes) {
-        int cx = static_cast<int>(std::round(dot.x * gw));
-        int cy = static_cast<int>(std::round(dot.y * gh));
-        int rad = std::max(6, static_cast<int>(std::round(dot.r * minSmall)));
+    // 1. Build binary mask from normalized brush strokes + compute tight bounding box
+    std::vector<uint8_t> mask(static_cast<size_t>(w) * h, 0);
+    int minDim = std::min(w, h);
+    int bx0 = w, by0 = h, bx1 = -1, by1 = -1;
+    for (const auto& d : strokes) {
+        int cx = static_cast<int>(d.x * w);
+        int cy = static_cast<int>(d.y * h);
+        int rad = std::max(3, static_cast<int>(d.r * minDim));
         int r2 = rad * rad;
-        int y0 = std::max(0, cy - rad), y1 = std::min(gh - 1, cy + rad);
-        int x0 = std::max(0, cx - rad), x1 = std::min(gw - 1, cx + rad);
+        int y0 = std::max(1, cy - rad);
+        int y1 = std::min(h - 2, cy + rad);
+        int x0 = std::max(1, cx - rad);
+        int x1 = std::min(w - 2, cx + rad);
         for (int y = y0; y <= y1; ++y) {
             int dy = y - cy;
-            uint8_t* row = guideSmall.data() + static_cast<size_t>(y) * gw * 3;
+            uint8_t* mrow = mask.data() + static_cast<size_t>(y) * w;
             for (int x = x0; x <= x1; ++x) {
                 int dx = x - cx;
                 if (dx * dx + dy * dy <= r2) {
-                    uint8_t* p = row + static_cast<size_t>(x) * 3;
-                    p[0] = 255;
-                    p[1] = static_cast<uint8_t>(p[1] / 5);
-                    p[2] = static_cast<uint8_t>(p[2] / 5);
+                    mrow[x] = 1;
                 }
             }
         }
+        bx0 = std::min(bx0, x0);
+        by0 = std::min(by0, y0);
+        bx1 = std::max(bx1, x1);
+        by1 = std::max(by1, y1);
     }
+    if (bx1 < bx0 || by1 < by0) return;
 
-    std::vector<uint8_t> jpgClean, jpgGuide;
-    if (!encodeJpegRGB24ToMemory(cleanSmall.data(), gw, gh, 88, jpgClean) ||
-        !encodeJpegRGB24ToMemory(guideSmall.data(), gw, gh, 88, jpgGuide)) {
-        res.errorMsg = "JPEG encode failed";
-        return res;
+    // Add generous padding around bounding box for clean boundary & texture sampling
+    int pad = std::max(16, std::min(64, std::max(bx1 - bx0, by1 - by0) / 3));
+    int rx0 = std::max(0, bx0 - pad);
+    int ry0 = std::max(0, by0 - pad);
+    int rx1 = std::min(w - 1, bx1 + pad);
+    int ry1 = std::min(h - 1, by1 + pad);
+    int rw = rx1 - rx0 + 1;
+    int rh = ry1 - ry0 + 1;
+    if (rw < 4 || rh < 4) return;
+
+    // Extract ROI into float RGB + mask
+    struct PyrLevel {
+        int w = 0, h = 0;
+        std::vector<float> rgb;   // w * h * 3
+        std::vector<uint8_t> msk; // w * h (1 = hole)
+    };
+    std::vector<PyrLevel> pyr;
+    PyrLevel baseLvl;
+    baseLvl.w = rw;
+    baseLvl.h = rh;
+    baseLvl.rgb.resize(static_cast<size_t>(rw) * rh * 3);
+    baseLvl.msk.resize(static_cast<size_t>(rw) * rh);
+    for (int y = 0; y < rh; ++y) {
+        const uint8_t* srcRow = img + static_cast<size_t>(ry0 + y) * w * ch;
+        const uint8_t* mSrc = mask.data() + static_cast<size_t>(ry0 + y) * w;
+        float* dstRow = baseLvl.rgb.data() + static_cast<size_t>(y) * rw * 3;
+        uint8_t* mDst = baseLvl.msk.data() + static_cast<size_t>(y) * rw;
+        for (int x = 0; x < rw; ++x) {
+            const uint8_t* sp = srcRow + static_cast<size_t>(rx0 + x) * ch;
+            dstRow[x * 3 + 0] = sp[0];
+            dstRow[x * 3 + 1] = sp[1];
+            dstRow[x * 3 + 2] = sp[2];
+            mDst[x] = mSrc[rx0 + x];
+        }
     }
+    pyr.push_back(std::move(baseLvl));
 
-    std::string b64Clean = base64Encode(jpgClean.data(), jpgClean.size());
-    std::string b64Guide = base64Encode(jpgGuide.data(), jpgGuide.size());
-
-    // 4. Build Gemini REST generateContent request JSON
-    std::string body;
-    body.reserve(b64Clean.size() + b64Guide.size() + 1024);
-    body += "{\"contents\":[{\"role\":\"user\",\"parts\":[";
-    body += "{\"inlineData\":{\"mimeType\":\"image/jpeg\",\"data\":\"";
-    body += b64Clean;
-    body += "\"}},{\"inlineData\":{\"mimeType\":\"image/jpeg\",\"data\":\"";
-    body += b64Guide;
-    body += "\"}},{\"text\":\"The first image is the original photo. The second image marks the exact person(s) or object(s) to remove with bright red brush strokes. Remove everything highlighted in bright red cleanly and completely from the first image, reconstructing natural background, lighting, shadows, and textures to match the scene. Keep the rest of the image identical and preserve exact framing and aspect ratio.\"}";
-    body += "]}],\"generationConfig\":{\"responseModalities\":[\"IMAGE\"]}}";
-
-    CURL* curl = curl_easy_init();
-    if (!curl) {
-        res.errorMsg = "CURL init failed";
-        return res;
-    }
-
-    std::string resp;
-    const char* endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent";
-    struct curl_slist* headers = nullptr;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    std::string keyHdr = "x-goog-api-key: " + apiKey;
-    headers = curl_slist_append(headers, keyHdr.c_str());
-
-    curl_easy_setopt(curl, CURLOPT_URL, endpoint);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteStr);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
-
-    CURLcode rc = curl_easy_perform(curl);
-    long httpCode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-
-    if (rc != CURLE_OK) {
-        res.errorMsg = "Network error (check Wi-Fi)";
-        return res;
-    }
-    if (httpCode < 200 || httpCode >= 300) {
-        char ebuf[96];
-        std::snprintf(ebuf, sizeof(ebuf), "Gemini API HTTP %ld (check API Key/Quota)", httpCode);
-        res.errorMsg = ebuf;
-        return res;
-    }
-
-    // 5. Extract & decode returned image
-    std::string outB64;
-    if (!extractInlineImageBase64(resp, outB64)) {
-        res.errorMsg = "Gemini returned no image";
-        return res;
-    }
-    std::vector<uint8_t> imgBytes;
-    if (!base64Decode(outB64, imgBytes)) {
-        res.errorMsg = "Base64 decode failed";
-        return res;
-    }
-
-    SDL_RWops* rw = SDL_RWFromConstMem(imgBytes.data(), static_cast<int>(imgBytes.size()));
-    SDL_Surface* rawSurf = rw ? IMG_Load_RW(rw, 1) : nullptr;
-    if (!rawSurf) {
-        res.errorMsg = "Failed to decode Gemini image";
-        return res;
-    }
-    SDL_Surface* rgbSurf = SDL_ConvertSurfaceFormat(rawSurf, SDL_PIXELFORMAT_RGB24, 0);
-    SDL_FreeSurface(rawSurf);
-    if (!rgbSurf) {
-        res.errorMsg = "Surface format convert failed";
-        return res;
-    }
-
-    // 6. Resample Gemini output to full original resolution & soft-blend inside dilated highlight mask
-    //    so unhighlighted areas preserve 100% original full-resolution camera detail!
-    std::vector<uint8_t> gemFull(static_cast<size_t>(full.w) * full.h * 3);
-    resizeRGB24Bilinear(static_cast<const uint8_t*>(rgbSurf->pixels), rgbSurf->w, rgbSurf->h, 3,
-                        gemFull.data(), full.w, full.h);
-    SDL_FreeSurface(rgbSurf);
-
-    // Build feathered mask at working resolution (gw x gh) and apply smoothly at full resolution
-    std::vector<uint8_t> maskSmall(static_cast<size_t>(gw) * gh, 0);
-    for (const auto& dot : strokes) {
-        int cx = static_cast<int>(std::round(dot.x * gw));
-        int cy = static_cast<int>(std::round(dot.y * gh));
-        float innerR = std::max(8.0f, dot.r * minSmall * 1.15f);
-        float outerR = innerR * 1.45f;
-        int ir = static_cast<int>(std::ceil(outerR));
-        int y0 = std::max(0, cy - ir), y1 = std::min(gh - 1, cy + ir);
-        int x0 = std::max(0, cx - ir), x1 = std::min(gw - 1, cx + ir);
-        for (int y = y0; y <= y1; ++y) {
-            float dy = static_cast<float>(y - cy);
-            uint8_t* mrow = maskSmall.data() + static_cast<size_t>(y) * gw;
-            for (int x = x0; x <= x1; ++x) {
-                float dx = static_cast<float>(x - cx);
-                float dist = std::sqrt(dx * dx + dy * dy);
-                if (dist <= innerR) {
-                    mrow[x] = 255;
-                } else if (dist < outerR) {
-                    float t = 1.0f - (dist - innerR) / (outerR - innerR);
-                    uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(t * 255.0f)), 0, 255));
-                    if (a > mrow[x]) mrow[x] = a;
+    // Build coarse pyramid (downsample by 2x until tiny or max 6 levels)
+    for (int lv = 0; lv < 6; ++lv) {
+        const auto& prev = pyr.back();
+        if (prev.w <= 16 || prev.h <= 16) break;
+        int nw = (prev.w + 1) / 2;
+        int nh = (prev.h + 1) / 2;
+        PyrLevel nxt;
+        nxt.w = nw;
+        nxt.h = nh;
+        nxt.rgb.assign(static_cast<size_t>(nw) * nh * 3, 0.0f);
+        nxt.msk.assign(static_cast<size_t>(nw) * nh, 1);
+        int holeCnt = 0;
+        for (int y = 0; y < nh; ++y) {
+            for (int x = 0; x < nw; ++x) {
+                float sr = 0, sg = 0, sb = 0;
+                int valid = 0;
+                for (int dy = 0; dy < 2; ++dy) {
+                    int py = std::min(prev.h - 1, y * 2 + dy);
+                    for (int dx = 0; dx < 2; ++dx) {
+                        int px = std::min(prev.w - 1, x * 2 + dx);
+                        if (!prev.msk[static_cast<size_t>(py) * prev.w + px]) {
+                            const float* p = &prev.rgb[(static_cast<size_t>(py) * prev.w + px) * 3];
+                            sr += p[0]; sg += p[1]; sb += p[2];
+                            ++valid;
+                        }
+                    }
+                }
+                size_t idx = static_cast<size_t>(y) * nw + x;
+                if (valid > 0) {
+                    nxt.rgb[idx * 3 + 0] = sr / valid;
+                    nxt.rgb[idx * 3 + 1] = sg / valid;
+                    nxt.rgb[idx * 3 + 2] = sb / valid;
+                    nxt.msk[idx] = 0;
+                } else {
+                    nxt.msk[idx] = 1;
+                    ++holeCnt;
                 }
             }
         }
+        pyr.push_back(std::move(nxt));
+        if (holeCnt == 0) break;
     }
 
-    std::vector<uint8_t> outRgb(static_cast<size_t>(full.w) * full.h * 3);
-    for (int y = 0; y < full.h; ++y) {
-        int my = std::clamp((y * gh) / full.h, 0, gh - 1);
-        const uint8_t* mrow = maskSmall.data() + static_cast<size_t>(my) * gw;
-        const uint8_t* srow = full.pixels.data() + static_cast<size_t>(y) * full.w * full.channels;
-        const uint8_t* grow = gemFull.data() + static_cast<size_t>(y) * full.w * 3;
-        uint8_t* drow = outRgb.data() + static_cast<size_t>(y) * full.w * 3;
-        for (int x = 0; x < full.w; ++x) {
-            int mx = std::clamp((x * gw) / full.w, 0, gw - 1);
-            int a = mrow[mx];
-            const uint8_t* sp = srow + static_cast<size_t>(x) * full.channels;
-            const uint8_t* gp = grow + static_cast<size_t>(x) * 3;
-            uint8_t* dp = drow + static_cast<size_t>(x) * 3;
-            if (a == 0) {
-                dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
-            } else if (a == 255) {
-                dp[0] = gp[0]; dp[1] = gp[1]; dp[2] = gp[2];
-            } else {
-                int inv = 255 - a;
-                dp[0] = static_cast<uint8_t>((sp[0] * inv + gp[0] * a) / 255);
-                dp[1] = static_cast<uint8_t>((sp[1] * inv + gp[1] * a) / 255);
-                dp[2] = static_cast<uint8_t>((sp[2] * inv + gp[2] * a) / 255);
+    auto relaxLevel = [](PyrLevel& L, int iters) {
+        // Initialize any remaining masked pixels with average of clean pixels on coarsest level
+        for (int it = 0; it < iters; ++it) {
+            for (int y = 1; y < L.h - 1; ++y) {
+                for (int x = 1; x < L.w - 1; ++x) {
+                    size_t idx = static_cast<size_t>(y) * L.w + x;
+                    if (!L.msk[idx]) continue;
+                    const float* pL = &L.rgb[(idx - 1) * 3];
+                    const float* pR = &L.rgb[(idx + 1) * 3];
+                    const float* pU = &L.rgb[(idx - L.w) * 3];
+                    const float* pD = &L.rgb[(idx + L.w) * 3];
+                    float* pC = &L.rgb[idx * 3];
+                    pC[0] = 0.25f * (pL[0] + pR[0] + pU[0] + pD[0]);
+                    pC[1] = 0.25f * (pL[1] + pR[1] + pU[1] + pD[1]);
+                    pC[2] = 0.25f * (pL[2] + pR[2] + pU[2] + pD[2]);
+                }
             }
+        }
+    };
+
+    // Initialize coarsest level hole pixels from clean mean, then relax
+    {
+        auto& top = pyr.back();
+        double mr = 0, mg = 0, mb = 0;
+        int cnt = 0;
+        for (size_t i = 0; i < top.msk.size(); ++i) {
+            if (!top.msk[i]) {
+                mr += top.rgb[i * 3 + 0];
+                mg += top.rgb[i * 3 + 1];
+                mb += top.rgb[i * 3 + 2];
+                ++cnt;
+            }
+        }
+        if (cnt > 0) {
+            float fr = static_cast<float>(mr / cnt);
+            float fg = static_cast<float>(mg / cnt);
+            float fb = static_cast<float>(mb / cnt);
+            for (size_t i = 0; i < top.msk.size(); ++i) {
+                if (top.msk[i]) {
+                    top.rgb[i * 3 + 0] = fr;
+                    top.rgb[i * 3 + 1] = fg;
+                    top.rgb[i * 3 + 2] = fb;
+                }
+            }
+        }
+        relaxLevel(top, 40);
+    }
+
+    // Coarse-to-fine upsample + Gauss-Seidel harmonic smoothing
+    for (int lv = static_cast<int>(pyr.size()) - 2; lv >= 0; --lv) {
+        const auto& coarse = pyr[lv + 1];
+        auto& fine = pyr[lv];
+        for (int y = 0; y < fine.h; ++y) {
+            float fy = (y + 0.5f) * 0.5f - 0.5f;
+            int cy0 = std::clamp(static_cast<int>(std::floor(fy)), 0, coarse.h - 1);
+            int cy1 = std::min(coarse.h - 1, cy0 + 1);
+            float wy = std::clamp(fy - cy0, 0.0f, 1.0f);
+            for (int x = 0; x < fine.w; ++x) {
+                size_t idx = static_cast<size_t>(y) * fine.w + x;
+                if (!fine.msk[idx]) continue;
+                float fx = (x + 0.5f) * 0.5f - 0.5f;
+                int cx0 = std::clamp(static_cast<int>(std::floor(fx)), 0, coarse.w - 1);
+                int cx1 = std::min(coarse.w - 1, cx0 + 1);
+                float wx = std::clamp(fx - cx0, 0.0f, 1.0f);
+                const float* c00 = &coarse.rgb[(static_cast<size_t>(cy0) * coarse.w + cx0) * 3];
+                const float* c10 = &coarse.rgb[(static_cast<size_t>(cy0) * coarse.w + cx1) * 3];
+                const float* c01 = &coarse.rgb[(static_cast<size_t>(cy1) * coarse.w + cx0) * 3];
+                const float* c11 = &coarse.rgb[(static_cast<size_t>(cy1) * coarse.w + cx1) * 3];
+                for (int c = 0; c < 3; ++c) {
+                    float topv = c00[c] * (1.0f - wx) + c10[c] * wx;
+                    float botv = c01[c] * (1.0f - wx) + c11[c] * wx;
+                    fine.rgb[idx * 3 + c] = topv * (1.0f - wy) + botv * wy;
+                }
+            }
+        }
+        relaxLevel(fine, (lv == 0) ? 14 : 18);
+    }
+
+    // 3. Natural Ring Texture/Grain Transfer (prevents overly smooth/plastic fill)
+    auto& res = pyr[0];
+    std::vector<float> detailR, detailG, detailB;
+    detailR.reserve(4096);
+    detailG.reserve(4096);
+    detailB.reserve(4096);
+    for (int y = 2; y < rh - 2; ++y) {
+        for (int x = 2; x < rw - 2; ++x) {
+            size_t idx = static_cast<size_t>(y) * rw + x;
+            if (res.msk[idx]) continue;
+            // Sample clean pixels within ring near mask
+            bool nearHole = (res.msk[idx - 2] || res.msk[idx + 2] ||
+                             res.msk[idx - 2 * rw] || res.msk[idx + 2 * rw]);
+            if (!nearHole) continue;
+            const float* p = &res.rgb[idx * 3];
+            const float* pL = &res.rgb[(idx - 1) * 3];
+            const float* pR = &res.rgb[(idx + 1) * 3];
+            const float* pU = &res.rgb[(idx - rw) * 3];
+            const float* pD = &res.rgb[(idx + rw) * 3];
+            detailR.push_back(p[0] - 0.25f * (pL[0] + pR[0] + pU[0] + pD[0]));
+            detailG.push_back(p[1] - 0.25f * (pL[1] + pR[1] + pU[1] + pD[1]));
+            detailB.push_back(p[2] - 0.25f * (pL[2] + pR[2] + pU[2] + pD[2]));
         }
     }
 
-    // 7. Overwrite original file safely at full original resolution (Q98 4:4:4; no duplicate kept)
-    res.outPath = origPath;
-    std::string tmpPath = origPath + ".photoup_tmp";
-    auto slash = res.outPath.rfind('/');
-    res.shortName = (slash == std::string::npos) ? res.outPath : res.outPath.substr(slash + 1);
-    res.outW = full.w;
-    res.outH = full.h;
-    if (saveJpegRGB24(tmpPath, outRgb.data(), full.w, full.h, 98)) {
-        std::remove(origPath.c_str());
-        res.ok = (std::rename(tmpPath.c_str(), origPath.c_str()) == 0);
-        if (!res.ok) std::remove(tmpPath.c_str());
-    } else {
-        std::remove(tmpPath.c_str());
-        res.ok = false;
+    // Write result back to image with subtle matched grain
+    size_t dCnt = detailR.size();
+    for (int y = 0; y < rh; ++y) {
+        uint8_t* dstRow = img + static_cast<size_t>(ry0 + y) * w * ch;
+        for (int x = 0; x < rw; ++x) {
+            size_t idx = static_cast<size_t>(y) * rw + x;
+            if (!res.msk[idx]) continue;
+            float r = res.rgb[idx * 3 + 0];
+            float g = res.rgb[idx * 3 + 1];
+            float b = res.rgb[idx * 3 + 2];
+            if (dCnt > 8) {
+                uint32_t hsh = static_cast<uint32_t>(x * 73856093u ^ y * 19349663u);
+                size_t di = hsh % dCnt;
+                r += detailR[di] * 0.65f;
+                g += detailG[di] * 0.65f;
+                b += detailB[di] * 0.65f;
+            }
+            uint8_t* dp = dstRow + static_cast<size_t>(rx0 + x) * ch;
+            dp[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(r + 0.5f), 0, 255));
+            dp[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(g + 0.5f), 0, 255));
+            dp[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(b + 0.5f), 0, 255));
+        }
     }
-    if (!res.ok) res.errorMsg = "Failed to save edited photo";
-    return res;
 }
-
-class AsyncGeminiEraser {
-public:
-    AsyncGeminiEraser() {
-        worker = std::thread([this]() { run(); });
-    }
-    ~AsyncGeminiEraser() {
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            stop = true;
-        }
-        cv.notify_all();
-        if (worker.joinable()) worker.join();
-    }
-    bool start(const std::string& apiKey, const std::string& path, const std::vector<EraseDot>& strokes) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (busy) return false;
-        jobKey = apiKey;
-        jobPath = path;
-        jobStrokes = strokes;
-        hasJob = true;
-        busy = true;
-        cv.notify_one();
-        return true;
-    }
-    bool isBusy() {
-        std::lock_guard<std::mutex> lk(mtx);
-        return busy;
-    }
-    bool pollResult(GeminiEraseResult& out) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (!hasRes) return false;
-        out = std::move(lastRes);
-        hasRes = false;
-        return true;
-    }
-private:
-    void run() {
-        while (true) {
-            std::string k, p;
-            std::vector<EraseDot> st;
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                cv.wait(lk, [this]() { return stop || hasJob; });
-                if (stop) break;
-                k = jobKey;
-                p = jobPath;
-                st = std::move(jobStrokes);
-                hasJob = false;
-            }
-            GeminiEraseResult r = runGeminiEraseJob(k, p, st);
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                lastRes = std::move(r);
-                hasRes = true;
-                busy = false;
-            }
-        }
-    }
-    std::mutex mtx;
-    std::condition_variable cv;
-    std::thread worker;
-    bool stop = false;
-    bool hasJob = false;
-    bool busy = false;
-    bool hasRes = false;
-    std::string jobKey;
-    std::string jobPath;
-    std::vector<EraseDot> jobStrokes;
-    GeminiEraseResult lastRes;
-};
 
 class AsyncSaver {
 public:
@@ -2166,7 +2147,6 @@ int main(int, char**) {
 
     AsyncImageLoader loader;
     AsyncSaver saver;
-    AsyncGeminiEraser geminiEraser;
     std::vector<EraseDot> eraseStrokes;
     float eraseBrushR = 0.045f;
     bool paintingErase = false;
@@ -2334,7 +2314,7 @@ int main(int, char**) {
 
         editedPreviewDirty = false;
         bool hasWB = (edit.wbMode != 0 || std::abs(edit.wbTemp) > 0.5f || std::abs(edit.wbTint) > 0.5f);
-        if (!edit.autoLight && !hasWB && !(edit.spotEnabled && std::abs(edit.spotEV) > 0.02f) && edit.noiseLevel <= 0) {
+        if (!edit.autoLight && !hasWB && !(edit.spotEnabled && std::abs(edit.spotEV) > 0.02f) && edit.noiseLevel <= 0 && edit.appliedEraseStrokes.empty()) {
             clearEditedPreview();
             return;
         }
@@ -2348,6 +2328,9 @@ int main(int, char**) {
 
         editedBuf.resize(pv->cpuPixels.size());
         applyLightEdits(pv->cpuPixels.data(), editedBuf.data(), pv->w, pv->h, pv->channels, edit);
+        if (!edit.appliedEraseStrokes.empty()) {
+            applyOfflineInpaint(editedBuf.data(), pv->w, pv->h, pv->channels, edit.appliedEraseStrokes);
+        }
         if (edit.noiseLevel > 0) {
             applyNoiseReduction(editedBuf.data(), pv->w, pv->h, pv->channels, edit.noiseLevel);
         }
@@ -2568,35 +2551,6 @@ int main(int, char**) {
             }
         }
 
-        GeminiEraseResult gres;
-        if (geminiEraser.pollResult(gres)) {
-            if (gres.ok) {
-                char gmsg[160];
-                std::snprintf(gmsg, sizeof(gmsg), "AI Removed -> %s (%dx%d)", gres.shortName.c_str(), gres.outW, gres.outH);
-                showToast(gmsg, false, 3500);
-                eraseStrokes.clear();
-                activeTool = EditTool::NONE;
-                // Invalidate caches & reload the overwritten cleaned photo immediately!
-                std::string newPath = gres.outPath;
-                thumbCache.remove(newPath);
-                previewCache.remove(newPath);
-                scanDirectory(currentDir, allEntries, imageEntries);
-                for (int i = 0; i < static_cast<int>(imageEntries.size()); ++i) {
-                    if (imageEntries[i].fullPath == newPath) {
-                        imgIdx = i;
-                        edit.reset();
-                        clearEditedPreview();
-                        clearFullTex();
-                        zoom1to1 = false;
-                        break;
-                    }
-                }
-                scheduleVisibleThumbs();
-                schedulePrefetch();
-            } else {
-                showToast(gres.errorMsg.empty() ? "Gemini AI erase failed!" : gres.errorMsg, true, 3500);
-            }
-        }
 
         // Drain up to 6 completed background decodes per frame
         for (int k = 0; k < 6; ++k) {
@@ -2673,30 +2627,20 @@ int main(int, char**) {
         }
 
         if (showSettingsModal) {
-            const SDL_Rect btnEditUrl  = {190, 496, 290, 48};
-            const SDL_Rect btnEditKey  = {500, 496, 330, 48};
-            const SDL_Rect btnCloseSet = {850, 496, 230, 48};
+            const SDL_Rect btnEditUrl  = {190, 456, 420, 48};
+            const SDL_Rect btnCloseSet = {650, 456, 440, 48};
             bool editUrlPressed = (kDown & HidNpadButton_A) != 0;
-            bool editKeyPressed = (kDown & HidNpadButton_X) != 0;
             bool closePressed   = (kDown & HidNpadButton_B) != 0;
             if (touchDown && !prevTouchDown) {
                 if (hitRect(tx, ty, btnEditUrl)) editUrlPressed = true;
-                else if (hitRect(tx, ty, btnEditKey)) editKeyPressed = true;
                 else if (hitRect(tx, ty, btnCloseSet)) closePressed = true;
             }
             if (editUrlPressed) {
                 if (editTextWithKeyboard(settings.gdriveUrl,
-                                         "Google Drive Upload URL (Apps Script Web App)",
+                                         "Google Drive Upload URL (Apps Script /exec)",
                                          "https://script.google.com/macros/s/.../exec")) {
                     saveSettings(settings);
                     showToast("Google Drive URL saved!", false, 2000);
-                }
-            } else if (editKeyPressed) {
-                if (editTextWithKeyboard(settings.geminiApiKey,
-                                         "Gemini API Key (AI Studio)",
-                                         "AIza...")) {
-                    saveSettings(settings);
-                    showToast("Gemini API Key saved!", false, 2000);
                 }
             } else if (closePressed) {
                 showSettingsModal = false;
@@ -2918,7 +2862,7 @@ int main(int, char**) {
                         else {
                             zoom1to1 = false;
                             activeTool = EditTool::ERASE;
-                            showToast("AI Erase: Highlight object on screen, then press [A]", false, 2200);
+                            showToast("Erase (Offline): Highlight object on screen, then press [A]", false, 2200);
                         }
                         break;
                     case 7: resetEdits(); break;
@@ -2984,16 +2928,16 @@ int main(int, char**) {
                 }
             } else if ((kDown & HidNpadButton_A) && !zrHeld) {
                 if (activeTool == EditTool::ERASE) {
-                    if (geminiEraser.isBusy()) {
-                        showToast("Gemini AI is already processing...", false, 1500);
-                    } else if (settings.geminiApiKey.empty()) {
-                        showSettingsModal = true;
-                        showToast("Set Gemini API Key in SET first!", true, 2500);
-                    } else if (eraseStrokes.empty()) {
+                    if (eraseStrokes.empty()) {
                         showToast("Touch & drag on photo to highlight object first", true, 2000);
-                    } else if (!imageEntries.empty()) {
-                        geminiEraser.start(settings.geminiApiKey, imageEntries[imgIdx].fullPath, eraseStrokes);
-                        showToast("Sending highlight to Gemini AI...", false, 2200);
+                    } else {
+                        edit.appliedEraseStrokes.insert(edit.appliedEraseStrokes.end(),
+                                                        eraseStrokes.begin(), eraseStrokes.end());
+                        eraseStrokes.clear();
+                        edit.dirty = true;
+                        editedPreviewDirty = true;
+                        activeTool = EditTool::NONE;
+                        showToast("Object removed (Offline)  |  [SAVE] or [RST] to undo", false, 2200);
                     }
                 } else if (activeTool != EditTool::NONE) {
                     activeTool = EditTool::NONE;
@@ -3226,7 +3170,7 @@ int main(int, char**) {
                         } else {
                             zoom1to1 = false;
                             activeTool = EditTool::ERASE;
-                            showToast("AI Erase: Highlight object on screen, then press [A]", false, 2200);
+                            showToast("Erase (Offline): Highlight object on screen, then press [A]", false, 2200);
                         }
                     }
                     else if (hitRect(tx, ty, btnReset)) resetEdits();
@@ -3297,15 +3241,13 @@ int main(int, char**) {
                     }
                 } else if (activeTool == EditTool::ERASE && !eraseStrokes.empty() &&
                            hitRect(tx, ty, {SCREEN_W - 356, SCREEN_H - FOOTER_H - 64, 338, 48})) {
-                    if (geminiEraser.isBusy()) {
-                        showToast("Gemini AI is already processing...", false, 1500);
-                    } else if (settings.geminiApiKey.empty()) {
-                        showSettingsModal = true;
-                        showToast("Set Gemini API Key in SET first!", true, 2500);
-                    } else if (!imageEntries.empty()) {
-                        geminiEraser.start(settings.geminiApiKey, imageEntries[imgIdx].fullPath, eraseStrokes);
-                        showToast("Sending highlight to Gemini AI...", false, 2200);
-                    }
+                    edit.appliedEraseStrokes.insert(edit.appliedEraseStrokes.end(),
+                                                    eraseStrokes.begin(), eraseStrokes.end());
+                    eraseStrokes.clear();
+                    edit.dirty = true;
+                    editedPreviewDirty = true;
+                    activeTool = EditTool::NONE;
+                    showToast("Object removed (Offline)  |  [SAVE] or [RST] to undo", false, 2200);
                 } else if (hitRect(tx, ty, mainViewport)) {
                     sidebarTouching = false;
                     if (activeTool == EditTool::ERASE && curDispRect.w > 0 && curDispRect.h > 0) {
@@ -3422,7 +3364,7 @@ int main(int, char**) {
         SDL_RenderFillRect(renderer, &header);
 
         if (mode == AppMode::FOLDER_PICKER) {
-            std::string hdrTitle = (currentDir == "STORAGE://") ? "Photo Up v2.1  |  Select Storage (SD / USB OTG)" : ("Photo Up v2.1  |  " + currentDir);
+            std::string hdrTitle = (currentDir == "STORAGE://") ? "Photo Up v2.2  |  Select Storage (SD / USB OTG)" : ("Photo Up v2.2  |  " + currentDir);
             drawText(renderer, hdrTitle, 24, 16, 2, white, SCREEN_W - 256);
 
             SDL_Rect btnStorageHdr = {SCREEN_W - 220, 8, 200, 32};
@@ -3515,7 +3457,7 @@ int main(int, char**) {
             drawBtn(btnSpotSub, "-", false, amber);
             drawBtn(btnSpotAdd, "+", false, amber);
             drawBtn(btnCrop, "CROP", activeTool == EditTool::CROP || (edit.cropEnabled && edit.cropScale < 0.995f), accent);
-            drawBtn(btnErase, geminiEraser.isBusy() ? "AI..." : "ERASE", activeTool == EditTool::ERASE || geminiEraser.isBusy(), rose);
+            drawBtn(btnErase, "ERASE", activeTool == EditTool::ERASE || !edit.appliedEraseStrokes.empty(), rose);
             drawBtn(btnReset, "RST", false, muted);
             drawBtn(btnSave, saver.isSaving() ? "SAVING" : "SAVE", edit.dirty, emerald);
             drawBtn(btnUpload, upStat.active ? "UP..." : "UPLOAD", upStat.active, accent);
@@ -3700,23 +3642,15 @@ int main(int, char**) {
             SDL_SetRenderDrawColor(renderer, 45, 58, 82, 255);
             SDL_RenderDrawLine(renderer, 0, SCREEN_H - FOOTER_H, SCREEN_W, SCREEN_H - FOOTER_H);
 
-            // Floating "[A] Remove (Gemini)" action button in ERASE mode
+            // Floating "[A] Remove (Offline)" action button in ERASE mode
             if (activeTool == EditTool::ERASE && !eraseStrokes.empty()) {
                 SDL_Rect goBtn = {SCREEN_W - 356, SCREEN_H - FOOTER_H - 64, 338, 48};
                 SDL_SetRenderDrawColor(renderer, 225, 29, 72, 240);
                 SDL_RenderFillRect(renderer, &goBtn);
                 drawThickRect(renderer, goBtn, 2, white);
-                drawText(renderer, "[A] Remove (Gemini)", goBtn.x + 10, goBtn.y + 16, 2, white, goBtn.w - 16);
+                drawText(renderer, "[A] Remove (Offline)", goBtn.x + 10, goBtn.y + 16, 2, white, goBtn.w - 16);
             }
 
-            // Live Gemini AI processing banner
-            if (geminiEraser.isBusy()) {
-                SDL_Rect gbox = {SCREEN_W - 440, HEADER_H + TOOLBAR_H + 10, 422, 46};
-                SDL_SetRenderDrawColor(renderer, 48, 16, 36, 235);
-                SDL_RenderFillRect(renderer, &gbox);
-                drawThickRect(renderer, gbox, 2, rose);
-                drawText(renderer, "Gemini AI: Removing object...", gbox.x + 14, gbox.y + 15, 2, white, gbox.w - 24);
-            }
 
             // Floating White Balance Menu overlay
             if (activeTool == EditTool::WB) {
@@ -3778,7 +3712,7 @@ int main(int, char**) {
                 drawText(renderer, "[Left/Right/Touch]NR Level (OFF/LOW/MED/HIGH) [A]Save [B/-]Close",
                          18, SCREEN_H - 34, 2, emerald, SCREEN_W - 36);
             } else if (activeTool == EditTool::ERASE) {
-                drawText(renderer, "[Touch/Drag]Highlight [+/-]Brush [A]Remove(Gemini) [RST]Clear [B]Exit",
+                drawText(renderer, "[Touch/Drag]Highlight [+/-]Brush [A]Remove(Offline) [RST]Clear [B]Exit",
                          18, SCREEN_H - 34, 2, rose, SCREEN_W - 36);
             } else if (activeTool == EditTool::WB) {
                 drawText(renderer, "[Up/Down]Preset [Left/Right/+-]Temp [R-Stick]Tint [A]Save [B]Close",
@@ -3813,52 +3747,39 @@ int main(int, char**) {
             SDL_RenderFillRect(renderer, &fil);
         }
 
-        // Settings Modal (Configure Google Drive URL + Gemini API Key)
+        // Settings Modal (Configure Google Drive Apps Script URL)
         if (showSettingsModal) {
             SDL_Rect dim = {0, 0, SCREEN_W, SCREEN_H};
             SDL_SetRenderDrawColor(renderer, 0, 0, 0, 185);
             SDL_RenderFillRect(renderer, &dim);
 
-            SDL_Rect box = {150, 120, 980, 460};
+            SDL_Rect box = {150, 160, 980, 380};
             SDL_SetRenderDrawColor(renderer, 22, 30, 48, 255);
             SDL_RenderFillRect(renderer, &box);
             drawThickRect(renderer, box, 2, accent);
 
-            drawText(renderer, "Settings - Photo Up", 190, 146, 3, white);
+            drawText(renderer, "Settings - Photo Up v2.2", 190, 190, 3, white);
 
-            drawText(renderer, "1. Google Drive Upload URL:", 190, 206, 2, muted);
-            SDL_Rect urlBox = {190, 234, 900, 48};
+            drawText(renderer, "Google Drive Upload URL (Apps Script Web App .../exec):", 190, 260, 2, muted);
+            SDL_Rect urlBox = {190, 292, 900, 52};
             SDL_SetRenderDrawColor(renderer, 12, 18, 30, 255);
             SDL_RenderFillRect(renderer, &urlBox);
             drawThickRect(renderer, urlBox, 1, {71, 85, 105, 255});
-            std::string shownUrl = settings.gdriveUrl.empty() ? "(Not configured - press A to enter URL)" : settings.gdriveUrl;
-            drawText(renderer, shownUrl, urlBox.x + 14, urlBox.y + 16, 2,
+            std::string shownUrl = settings.gdriveUrl.empty() ? "(Not configured - press A to enter /exec URL)" : settings.gdriveUrl;
+            drawText(renderer, shownUrl, urlBox.x + 14, urlBox.y + 18, 2,
                      settings.gdriveUrl.empty() ? amber : emerald, urlBox.w - 28);
 
-            drawText(renderer, "2. Gemini API Key (AI Object/Person Removal):", 190, 306, 2, muted);
-            SDL_Rect keyBox = {190, 334, 900, 48};
-            SDL_SetRenderDrawColor(renderer, 12, 18, 30, 255);
-            SDL_RenderFillRect(renderer, &keyBox);
-            drawThickRect(renderer, keyBox, 1, {71, 85, 105, 255});
-            drawText(renderer, maskApiKey(settings.geminiApiKey), keyBox.x + 14, keyBox.y + 16, 2,
-                     settings.geminiApiKey.empty() ? amber : rose, keyBox.w - 28);
+            drawText(renderer, "Tip: Edit sdmc:/switch/PhotoUp/settings.ini", 190, 376, 2, muted, 900);
 
-            drawText(renderer, "Tip: Edit sdmc:/switch/PhotoUp/settings.ini", 190, 412, 2, muted, 900);
-
-            SDL_Rect bEditUrl = {190, 496, 290, 48};
+            SDL_Rect bEditUrl = {190, 456, 420, 48};
             SDL_SetRenderDrawColor(renderer, 37, 99, 235, 255);
             SDL_RenderFillRect(renderer, &bEditUrl);
-            drawText(renderer, "[A] Drive URL", bEditUrl.x + 36, bEditUrl.y + 16, 2, white, bEditUrl.w - 20);
+            drawText(renderer, "[A] Edit Drive URL", bEditUrl.x + 70, bEditUrl.y + 16, 2, white, bEditUrl.w - 20);
 
-            SDL_Rect bEditKey = {500, 496, 330, 48};
-            SDL_SetRenderDrawColor(renderer, 225, 29, 72, 255);
-            SDL_RenderFillRect(renderer, &bEditKey);
-            drawText(renderer, "[X] Gemini API Key", bEditKey.x + 18, bEditKey.y + 16, 2, white, bEditKey.w - 20);
-
-            SDL_Rect bClose = {850, 496, 230, 48};
+            SDL_Rect bClose = {650, 456, 440, 48};
             SDL_SetRenderDrawColor(renderer, 51, 65, 85, 255);
             SDL_RenderFillRect(renderer, &bClose);
-            drawText(renderer, "[B] Close", bClose.x + 42, bClose.y + 16, 2, white);
+            drawText(renderer, "[B] Close", bClose.x + 145, bClose.y + 16, 2, white);
         }
 
         if (!toastMsg.empty() && now < toastUntil) {
