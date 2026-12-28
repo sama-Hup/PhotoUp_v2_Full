@@ -1,0 +1,34 @@
+name: Build Photo Up NRO
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Switch SDL2, libjpeg-turbo, curl, NTFS-3G, and lwext4
+        run: |
+          dkp-pacman -Sy --noconfirm switch-sdl2 switch-sdl2_image switch-libjpeg-turbo switch-curl switch-ntfs-3g switch-lwext4
+
+      - name: Build and install libusbhsfs (USB OTG FAT/exFAT/NTFS/EXT)
+        run: |
+          curl -sL https://github.com/DarkMatterCore/libusbhsfs/archive/refs/heads/main.tar.gz | tar -xz -C /tmp
+          make -C /tmp/libusbhsfs-main BUILD_TYPE=GPL install
+
+      - name: Build PhotoUp.nro
+        run: |
+          make -j$(nproc)
+
+      - name: Upload PhotoUp.nro artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoUp-nro
+          path: PhotoUp.nro
