@@ -17,7 +17,7 @@ INCLUDES	:=	source
 
 APP_TITLE	:=	Photo Up
 APP_AUTHOR	:=	Switch Homebrew
-APP_VERSION	:=	2.3.0
+APP_VERSION	:=	2.4.0
 ICON		:=	icon.jpg
 
 ARCH		:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
